@@ -1,0 +1,22 @@
+{
+  "zerotunnel-wrt": {
+    "description": "Control Zero Tunnel",
+    "read": {
+      "ubus": {
+        "zerotunnel-wrt": [
+          "status"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "zerotunnel-wrt": [
+          "save",
+          "check",
+          "start",
+          "stop"
+        ]
+      }
+    }
+  }
+}

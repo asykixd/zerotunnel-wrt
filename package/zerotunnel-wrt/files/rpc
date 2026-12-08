@@ -1,0 +1,108 @@
+#!/bin/sh
+
+. /usr/share/zerotunnel-wrt/common
+
+result() {
+	json_init
+	json_add_boolean ok "$1"
+	[ -z "$2" ] || json_add_string error "$2"
+	json_dump
+}
+
+stop_runner() {
+	rm -f "$STATE/mode"
+	"$SERVICE" stop >/dev/null 2>&1 9>&- || :
+	(
+		exec 8>"$STATE/runner.lock" || exit 1
+		flock -x -w 15 8
+	)
+}
+
+status_report() {
+	local current public_client installed
+	current="$(cat "$STATE/status" 2>/dev/null)" || current=off
+	if [ -r "$PROFILE" ] && json_load "$(cat "$PROFILE")"; then
+		json_get_var public_client client
+	fi
+	if [ "$current" = active ] &&
+		! nft get element inet "$TABLE" active "{ $public_client }" >/dev/null 2>&1; then
+		current=direct
+	fi
+	installed=0
+	[ ! -x "$MEOW" ] || installed=1
+	json_init
+	json_add_string state "$current"
+	json_add_boolean engine "$installed"
+	json_add_string client "${public_client:-}"
+	json_dump
+}
+
+case "$1" in
+	list)
+		printf '%s\n' '{"status":{},"save":{"client":"","server":"","port":"","uuid":"","sni":"","key":"","sid":"","fingerprint":"","flow":"","hybrid":""},"check":{},"start":{},"stop":{}}'
+		exit 0
+		;;
+	call) ;;
+	*) exit 1 ;;
+esac
+
+if [ "$2" = status ]; then
+	status_report
+	exit 0
+fi
+
+make_state || { result 0 state; exit 0; }
+exec 9>"$STATE/lock" || { result 0 state; exit 0; }
+flock -xn 9 || { result 0 busy; exit 0; }
+
+case "$2" in
+	save)
+		read -r input
+		if ! json_load "$input"; then result 0 bad_profile; exit 0; fi
+		profile_fields
+		if ! profile_validate; then result 0 bad_profile; exit 0; fi
+		if [ -f "$STATE/mode" ]; then
+			case "$(cat "$STATE/status" 2>/dev/null)" in
+				check_ok|check_failed|bad_config|bad_profile|no_lan|no_engine|engine_exit|firewall_error)
+					stop_runner || { result 0 busy; exit 0; }
+					;;
+				*) result 0 stop_first; exit 0 ;;
+			esac
+		fi
+		if mkdir -p "$BASE" && profile_store > "$BASE/profile.new" &&
+			mv -f "$BASE/profile.new" "$PROFILE"; then
+			status_set off
+			result 1
+		else
+			rm -f "$BASE/profile.new"
+			result 0 state
+		fi
+		;;
+	check|start)
+		if [ ! -x "$MEOW" ]; then result 0 no_engine; exit 0; fi
+		if [ ! -r "$PROFILE" ]; then result 0 bad_profile; exit 0; fi
+		stop_runner || { result 0 busy; exit 0; }
+		mode=check
+		[ "$2" = check ] || mode=capture
+		if status_set checking && printf '%s\n' "$mode" > "$STATE/mode" &&
+			"$SERVICE" start >/dev/null 2>&1 9>&-; then
+			result 1
+		else
+			rm -f "$STATE/mode"
+			status_set state
+			result 0 state
+		fi
+		;;
+	stop)
+		stop_runner || { result 0 busy; exit 0; }
+		if nft list table inet "$TABLE" >/dev/null 2>&1 &&
+			! nft delete table inet "$TABLE" >/dev/null 2>&1; then
+			status_set firewall_error
+			result 0 firewall_error
+		else
+			status_set off
+			result 1
+		fi
+		;;
+	*) result 0 unknown ;;
+esac

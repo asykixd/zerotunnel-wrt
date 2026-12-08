@@ -1,0 +1,134 @@
+#!/bin/sh
+
+. /usr/share/zerotunnel-wrt/common
+make_state || exit 1
+exec 8>"$STATE/runner.lock" || exit 1
+flock -xn 8 || exit 1
+
+cleanup() {
+	if [ -n "$core" ]; then
+		kill "$core" 2>/dev/null
+		wait "$core" 2>/dev/null
+	fi
+	nft delete table inet "$TABLE" >/dev/null 2>&1 || :
+	rm -f "$STATE/meow.json"
+}
+trap cleanup EXIT
+trap 'exit 0' HUP INT TERM
+
+error() {
+	status_set "$1"
+	exit 1
+}
+
+lan_device() {
+	ubus call network.interface.lan status 2>/dev/null |
+		jsonfilter -e '@.l3_device' 2>/dev/null
+}
+
+install_rules() {
+	local device="$1"
+	case "$device" in ''|*[!a-zA-Z0-9._-]*) return 1 ;; esac
+	{
+		if nft list table inet "$TABLE" >/dev/null 2>&1; then
+			printf 'delete table inet %s\n' "$TABLE"
+		fi
+		cat <<EOF
+table inet $TABLE {
+	set active {
+		type ipv4_addr
+		flags timeout
+	}
+	chain redirect {
+		type nat hook prerouting priority -101; policy accept;
+		iifname "$device" ip saddr @active jump client_tcp
+	}
+	chain client_tcp {
+		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+		fib daddr type local return
+		tcp dport 53 return
+		meta l4proto tcp redirect to :$REDIR_PORT
+	}
+	chain guard {
+		type filter hook input priority -5; policy accept;
+		iifname "$device" ip saddr @active ct status dnat tcp dport $REDIR_PORT return
+		tcp dport $REDIR_PORT drop
+	}
+}
+EOF
+	} | nft -f - >/dev/null 2>&1
+}
+
+set_capture() {
+	{
+		printf 'flush set inet %s active\n' "$TABLE"
+		if [ "$1" = on ]; then
+			printf 'add element inet %s active { %s timeout 45s }\n' "$TABLE" "$client"
+		fi
+	} | nft -f - >/dev/null 2>&1
+}
+
+probe() {
+	[ "$(curl -q --silent --fail --noproxy '' --proxy "socks5h://127.0.0.1:$SOCKS_PORT" \
+		--connect-timeout 4 --max-time 8 -o /dev/null -w '%{http_code}' \
+		https://www.gstatic.com/generate_204)" = 204 ]
+}
+
+[ -x "$MEOW" ] || error no_engine
+mode="$(cat "$STATE/mode" 2>/dev/null)"
+case "$mode" in check|capture) ;; *) exit 0 ;; esac
+blob="$(cat "$PROFILE" 2>/dev/null)" && json_load "$blob" || error bad_profile
+profile_fields
+profile_validate || error bad_profile
+device="$(lan_device)"
+[ -n "$device" ] || error no_lan
+install_rules "$device" || error firewall_error
+render_meow > "$STATE/meow.json" || error bad_profile
+"$MEOW" -d "$STATE" -f "$STATE/meow.json" -t >/dev/null 2>&1 || error bad_config
+"$MEOW" -d "$STATE" -f "$STATE/meow.json" 8>&- >/dev/null 2>&1 &
+core=$!
+
+status_set checking
+attempt=0
+while [ "$attempt" -lt 3 ]; do
+	kill -0 "$core" 2>/dev/null || error engine_exit
+	if probe; then
+		if [ "$mode" = check ]; then
+			status_set check_ok
+			exit 0
+		fi
+		break
+	fi
+	attempt=$((attempt + 1))
+	sleep 1
+done
+if [ "$mode" = check ]; then
+	error check_failed
+fi
+
+if [ "$attempt" -lt 3 ]; then
+	set_capture on || error firewall_error
+	status_set active
+else
+	status_set direct
+fi
+
+while :; do
+	sleep 20 8>&- &
+	wait "$!" || exit 0
+	kill -0 "$core" 2>/dev/null || error engine_exit
+	next_device="$(lan_device)"
+	if [ "$device" != "$next_device" ] || ! nft list table inet "$TABLE" >/dev/null 2>&1; then
+		set_capture off || :
+		status_set checking
+		install_rules "$next_device" || error firewall_error
+		device="$next_device"
+	fi
+	if probe; then
+		set_capture on || error firewall_error
+		status_set active
+	else
+		set_capture off || error firewall_error
+		status_set direct
+	fi
+done

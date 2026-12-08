@@ -1,0 +1,109 @@
+BASE=/etc/zerotunnel-wrt
+STATE=/var/run/zerotunnel-wrt
+PROFILE=$BASE/profile.json
+SERVICE=/etc/init.d/zerotunnel-wrt
+MEOW=/usr/bin/meow
+TABLE=zerotunnel_wrt
+SOCKS_PORT=19718
+REDIR_PORT=19719
+
+. /usr/share/libubox/jshn.sh
+
+make_state() {
+	umask 077
+	mkdir -p "$STATE"
+}
+
+status_set() {
+	printf '%s\n' "$1" > "$STATE/status.new" &&
+		mv -f "$STATE/status.new" "$STATE/status"
+}
+
+ipv4() {
+	printf '%s\n' "$1" | awk -F. '
+		NF != 4 || NR != 1 { bad = 1 }
+		{ for (i = 1; i <= NF; i++) if ($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i > 255) bad = 1 }
+		END { exit (NR != 1 || bad) }
+	'
+}
+
+hostname_valid() {
+	[ "${#1}" -le 253 ] || return 1
+	case "$1" in
+		''|.*|*..*|*[!a-zA-Z0-9.-]*) return 1 ;;
+	esac
+}
+
+profile_validate() {
+	ipv4 "$client" || return 1
+	hostname_valid "$server" && hostname_valid "$sni" || return 1
+	case "$port" in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+	printf '%s\n' "$uuid" | grep -Eq '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' || return 1
+	printf '%s\n' "$key" | grep -Eq '^[a-zA-Z0-9_-]{43}$' || return 1
+	case "$sid" in *[!0-9a-fA-F]*) return 1 ;; esac
+	[ "${#sid}" -le 16 ] && [ $(( ${#sid} % 2 )) -eq 0 ] || return 1
+	case "$fingerprint" in chrome|firefox|safari|edge|ios|android|random) ;; *) return 1 ;; esac
+	case "$flow" in ''|xtls-rprx-vision) ;; *) return 1 ;; esac
+	case "$hybrid" in 0|1) ;; *) return 1 ;; esac
+}
+
+profile_fields() {
+	json_get_vars client server port uuid sni key sid fingerprint flow hybrid
+}
+
+profile_store() {
+	json_init
+	json_add_string client "$client"
+	json_add_string server "$server"
+	json_add_string port "$port"
+	json_add_string uuid "$uuid"
+	json_add_string sni "$sni"
+	json_add_string key "$key"
+	json_add_string sid "$sid"
+	json_add_string fingerprint "$fingerprint"
+	json_add_string flow "$flow"
+	json_add_string hybrid "$hybrid"
+	json_dump
+}
+
+render_meow() {
+	json_init
+	json_add_string mode rule
+	json_add_string log-level warning
+	json_add_boolean allow-lan 1
+	json_add_string bind-address '*'
+	json_add_int redir-port "$REDIR_PORT"
+	json_add_array listeners
+	json_add_object ''
+	json_add_string name health
+	json_add_string type socks
+	json_add_string listen '127.0.0.1'
+	json_add_int port "$SOCKS_PORT"
+	json_close_object
+	json_close_array
+
+	json_add_array proxies
+	json_add_object ''
+	json_add_string name tunnel
+	json_add_string type vless
+	json_add_string server "$server"
+	json_add_int port "$port"
+	json_add_string uuid "$uuid"
+	json_add_string network tcp
+	json_add_boolean tls 1
+	json_add_string servername "$sni"
+	json_add_string client-fingerprint "$fingerprint"
+	[ -z "$flow" ] || json_add_string flow "$flow"
+	json_add_object reality-opts
+	json_add_string public-key "$key"
+	json_add_string short-id "$sid"
+	[ "$hybrid" = 0 ] || json_add_boolean support-x25519mlkem768 1
+	json_close_object
+	json_close_object
+	json_close_array
+	json_add_array rules
+	json_add_string '' 'MATCH,tunnel'
+	json_close_array
+	json_dump
+}
