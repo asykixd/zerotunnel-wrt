@@ -15,7 +15,7 @@ jobs:
       SDK: openwrt-sdk-23.05.3-ramips-mt7621_gcc-12.3.0_musl.Linux-x86_64.tar.xz
       SDK_SHA256: ccfa1b5780ac87629e286cb549c4e051a6857920893afc80fef81b2d00f32f59
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
       - name: Test profile parsing and shell syntax
         run: |
           node --test tests/*.test.cjs
